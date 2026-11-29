@@ -1151,9 +1151,21 @@
                 const body = (name === 'is_admin')
                     ? { action: 'rpc', name, args: params || {}, token: authToken }
                     : { action: 'admin_rpc', name, args: params || {}, token: authToken };
-                const p = gw(body);
+                // Big payloads (admin_overview) travel gzip+base64 packed; inflate them here.
+                const inflate = async (res) => {
+                    const d = res && res.data;
+                    if (d && typeof d.packed === 'string') {
+                        const bin = atob(d.packed);
+                        const bytes = new Uint8Array(bin.length);
+                        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                        const text = await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).text();
+                        res.data = JSON.parse(text);
+                    }
+                    return res;
+                };
+                const p = gw(body).then(inflate);
                 p.abortSignal = (signal) => {
-                    const base = gw(body);
+                    const base = gw(body).then(inflate);
                     const raced = Promise.race([base, new Promise((_, rej) => {
                         const onAbort = () => rej({ name: 'AbortError', message: 'The operation timed out.' });
                         if (signal.aborted) onAbort();
