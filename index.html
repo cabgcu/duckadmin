@@ -10,7 +10,6 @@
     <meta name="theme-color" content="#131316">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
-    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
     <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
     <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
@@ -1098,16 +1097,129 @@
         // QR codes link here so a phone's normal camera can scan them.
         const STUDENT_SITE_URL = 'https://cabgcu.com/duckhunt/'; // test site: https://cabgcu.com/projectduck/
 
-        // ---------- SUPABASE ----------
-        // Same project as index.html. Admin access comes from signing in with
-        // an account listed in private.admins, never from a key in this page.
-        const SUPABASE_URL = 'https://cvfzoxlqozmopavmlaxt.supabase.co';
-        const SUPABASE_ANON_KEY = 'sb_publishable_VKivvEek6IsBq6GrsLp1bw_39zjVpbA';
+        // ---------- POCKETBASE GATEWAY ----------
+        // Admin access comes from signing in with a staff account; the game
+        // data lives on the CAB PocketBase server behind this gateway.
+        const GW = 'https://db.cabgcu.com/api/dh/gateway';
+        let authToken = null;
+        try { authToken = localStorage.getItem('duckadmin.token') || null; } catch (e) {}
 
-        const db = window.supabase ? window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY) : null;
+        async function gw(body) {
+            try {
+                const r = await fetch(GW, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+                const j = await r.json();
+                if (j && j.error) return { data: null, error: { message: String(j.error) } };
+                return { data: j ? j.data : null, error: null };
+            } catch (e) {
+                return { data: null, error: { message: 'Network error. Check your connection and try again.' } };
+            }
+        }
+
+        const db = {
+            auth: {
+                async signInWithPassword({ email, password }) {
+                    const { data, error } = await gw({ action: 'auth_login', email, password });
+                    if (error || !data) return { data: null, error: error || { message: 'Sign-in failed.' } };
+                    authToken = data.access_token;
+                    try { localStorage.setItem('duckadmin.token', authToken); } catch (e) {}
+                    return { data: { user: data.user, session: { access_token: authToken, user: data.user } }, error: null };
+                },
+                async getSession() {
+                    if (!authToken) return { data: { session: null } };
+                    const { data } = await gw({ action: 'auth_session', token: authToken });
+                    if (!data || !data.user) {
+                        authToken = null;
+                        try { localStorage.removeItem('duckadmin.token'); } catch (e) {}
+                        return { data: { session: null } };
+                    }
+                    return { data: { session: { access_token: authToken, user: data.user } } };
+                },
+                async signOut({ scope } = {}) {
+                    if (scope !== 'others') {
+                        if (authToken) await gw({ action: 'auth_logout', token: authToken });
+                        authToken = null;
+                        try { localStorage.removeItem('duckadmin.token'); } catch (e) {}
+                    }
+                    return { error: null };
+                },
+                async updateUser({ password }) {
+                    const { error } = await gw({ action: 'auth_update_password', token: authToken, password });
+                    return { error };
+                }
+            },
+            rpc(name, params) {
+                const body = (name === 'is_admin')
+                    ? { action: 'rpc', name, args: params || {}, token: authToken }
+                    : { action: 'admin_rpc', name, args: params || {}, token: authToken };
+                const p = gw(body);
+                p.abortSignal = (signal) => {
+                    const base = gw(body);
+                    const raced = Promise.race([base, new Promise((_, rej) => {
+                        const onAbort = () => rej({ name: 'AbortError', message: 'The operation timed out.' });
+                        if (signal.aborted) onAbort();
+                        else signal.addEventListener('abort', onAbort, { once: true });
+                    })]);
+                    raced.abortSignal = () => raced;
+                    return raced;
+                };
+                return p;
+            },
+            channel(name) {
+                const handlers = [];
+                const ch = {
+                    _presence: {},
+                    on(type, filter, cb) { handlers.push({ type, filter: filter || {}, cb }); return ch; },
+                    subscribe(statusCb) {
+                        if (statusCb) setTimeout(() => statusCb('SUBSCRIBED'), 0);
+                        start();
+                        return ch;
+                    },
+                    presenceState() { return ch._presence; },
+                    unsubscribe() { stop(); }
+                };
+                function stop() { clearInterval(ch._t1); }
+                function start() {
+                    if (name === 'admin-live') {
+                        let vers = null;
+                        ch._t1 = setInterval(async () => {
+                            const v = (await gw({ action: 'version' })).data;
+                            if (!v) return;
+                            if (vers && JSON.stringify(v) !== JSON.stringify(vers)) {
+                                handlers.forEach(h => { if (h.type === 'postgres_changes') h.cb({}); });
+                            }
+                            vers = v;
+                        }, 10000);
+                    } else if (name === 'online-players') {
+                        ch._t1 = setInterval(async () => {
+                            const d = (await gw({ action: 'presence_list', token: authToken })).data;
+                            if (!d) return;
+                            const keys = {};
+                            (d.keys || []).forEach(k => { keys[k] = [{}]; });
+                            ch._presence = keys;
+                            handlers.forEach(h => { if (h.type === 'presence') h.cb({}); });
+                        }, 15000);
+                    }
+                }
+                return ch;
+            },
+            removeChannel(ch) { if (ch && ch.unsubscribe) ch.unsubscribe(); },
+            from(table) {
+                if (table !== 'duck_log') throw new Error('Unknown table: ' + table);
+                const q = { order: 'asc', offset: 0, limit: 1000 };
+                const builder = {
+                    select() { return builder; },
+                    order(col, opts) { q.order = (opts && opts.ascending === false) ? 'desc' : 'asc'; return builder; },
+                    range(from, to) { q.offset = from; q.limit = to - from + 1; return builder; },
+                    then(resolve, reject) {
+                        return gw({ action: 'q_duck_log', token: authToken, order: q.order, offset: q.offset, limit: q.limit }).then(resolve, reject);
+                    }
+                };
+                return builder;
+            }
+        };
 
         // timeoutMs gives up on a call instead of leaving the page hanging
-        // when the database is busy.
+        // when the server is busy.
         async function rpc(name, params, timeoutMs) {
             let query = db.rpc(name, params || {});
             if (timeoutMs && AbortSignal.timeout) query = query.abortSignal(AbortSignal.timeout(timeoutMs));
@@ -1116,7 +1228,7 @@
                 if (/abort|timeout|timed out/i.test((error.name || '') + ' ' + (error.message || ''))) {
                     throw new Error('The server took too long to answer. Try again.');
                 }
-                throw error;
+                throw new Error(error.message || 'request failed');
             }
             return data;
         }
